@@ -6007,6 +6007,205 @@ vm_page_free_unlocked(vm_page_t mem)
  *
  * Keep in sync with vm_page_release().
  */
+/*
+ * naiOS Step 3.2: Zero-driver HVC #0x4e42 ("NB") free-page reporting.
+ * Kept in plain __DATA (never __DATA_CONST / TUNABLE) to respect the
+ * 25F71 com.apple.kernel __DATA_CONST size ceiling.
+ */
+uint32_t naios_free_page_report = 0;
+uint32_t naios_free_page_report_ready = 0;
+uint64_t naios_free_page_reported_pages = 0;
+uint64_t naios_free_page_report_calls = 0;
+static uint32_t naios_sweep_in_progress = 0;
+
+struct naios_hvc_range {
+	uint64_t gpa;
+	uint64_t len;
+};
+
+#define NAIOS_HVC_PING          0ULL
+#define NAIOS_HVC_FREE_RANGE    1ULL
+#define NAIOS_HVC_FREE_BATCH    2ULL
+#define NAIOS_HVC_VERSION_V1    0x4e420001ULL
+
+static inline uint64_t
+naios_hvc_call(uint64_t op, uint64_t arg1, uint64_t arg2)
+{
+#if defined(__arm64__)
+	register uint64_t x0 __asm__("x0") = op;
+	register uint64_t x1 __asm__("x1") = arg1;
+	register uint64_t x2 __asm__("x2") = arg2;
+	__asm__ volatile("hvc #0x4e42"
+	    : "+r"(x0)
+	    : "r"(x1), "r"(x2)
+	    : "memory");
+	return x0;
+#else
+	(void)op;
+	(void)arg1;
+	(void)arg2;
+	return ~0ULL;
+#endif
+}
+
+boolean_t naios_free_page_report_probe(void);
+uint64_t naios_free_page_report_sweep(uint32_t max_mb);
+void naios_free_page_report_init(void);
+
+boolean_t
+naios_free_page_report_probe(void)
+{
+	if (os_atomic_load(&naios_free_page_report_ready, relaxed)) {
+		return TRUE;
+	}
+	uint64_t ver = naios_hvc_call(NAIOS_HVC_PING, 0, 0);
+	if (ver == NAIOS_HVC_VERSION_V1) {
+		os_atomic_store(&naios_free_page_report_ready, 1, relaxed);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static void
+naios_hvc_flush_ranges(const struct naios_hvc_range *ranges, uint32_t count)
+{
+	uint32_t idx = 0;
+	while (idx < count) {
+		vm_offset_t va = (vm_offset_t)&ranges[idx];
+		vm_offset_t page_end = (va + PAGE_SIZE) & ~(vm_offset_t)(PAGE_SIZE - 1);
+		uint32_t max_in_page = (uint32_t)((page_end - va) / sizeof(struct naios_hvc_range));
+		uint32_t chunk = count - idx;
+		if (max_in_page == 0) {
+			/* Entry straddles a 16 KiB stack page boundary: send as single FREE_RANGE. */
+			uint64_t reclaimed = naios_hvc_call(NAIOS_HVC_FREE_RANGE,
+			    ranges[idx].gpa, ranges[idx].len);
+			if (reclaimed > 0) {
+				os_atomic_add(&naios_free_page_reported_pages,
+				    reclaimed >> PAGE_SHIFT, relaxed);
+			}
+			os_atomic_inc(&naios_free_page_report_calls, relaxed);
+			idx++;
+			continue;
+		}
+		if (chunk > max_in_page) {
+			chunk = max_in_page;
+		}
+		uint64_t phys = (uint64_t)kvtophys(va);
+		if (phys != 0) {
+			uint64_t reclaimed = naios_hvc_call(NAIOS_HVC_FREE_BATCH, phys, chunk);
+			if (reclaimed > 0) {
+				os_atomic_add(&naios_free_page_reported_pages,
+				    reclaimed >> PAGE_SHIFT, relaxed);
+			}
+			os_atomic_inc(&naios_free_page_report_calls, relaxed);
+		}
+		idx += chunk;
+	}
+}
+
+static void
+naios_hvc_report_slist(vm_page_t head)
+{
+	struct naios_hvc_range ranges[64];
+	uint32_t nr = 0;
+
+	for (vm_page_t m = head; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+		uint64_t gpa = ((uint64_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT;
+		if (gpa == 0) {
+			continue;
+		}
+		if (nr > 0) {
+			struct naios_hvc_range *prev = &ranges[nr - 1];
+			if (gpa == prev->gpa + prev->len) {
+				prev->len += PAGE_SIZE;
+				continue;
+			}
+			if (gpa + PAGE_SIZE == prev->gpa) {
+				prev->gpa = gpa;
+				prev->len += PAGE_SIZE;
+				continue;
+			}
+		}
+		if (nr == 64) {
+			naios_hvc_flush_ranges(ranges, nr);
+			nr = 0;
+		}
+		ranges[nr].gpa = gpa;
+		ranges[nr].len = PAGE_SIZE;
+		nr++;
+	}
+	if (nr > 0) {
+		naios_hvc_flush_ranges(ranges, nr);
+	}
+}
+
+uint64_t
+naios_free_page_report_sweep(uint32_t max_mb)
+{
+	if (!naios_free_page_report_probe()) {
+		return 0;
+	}
+	if (!os_atomic_cmpxchg(&naios_sweep_in_progress, 0, 1, acquire)) {
+		return 0;
+	}
+
+	uint64_t before_pages = os_atomic_load(&naios_free_page_reported_pages, relaxed);
+	uint64_t max_pages = (max_mb > 0)
+	    ? ((uint64_t)max_mb * (1024ULL * 1024ULL / PAGE_SIZE))
+	    : ~0ULL;
+	/* Keep at least 256 MiB above vm_page_free_target free during the sweep. */
+	uint32_t reserve = vm_page_free_target + 16384;
+	uint64_t grabbed = 0;
+	vm_page_t held_all = VM_PAGE_NULL;
+
+	while (grabbed < max_pages && vm_page_free_count > reserve) {
+		vm_page_t batch_head = VM_PAGE_NULL;
+		vm_page_t batch_tail = VM_PAGE_NULL;
+		uint32_t batch_cnt = 0;
+
+		while (batch_cnt < 256 && grabbed < max_pages && vm_page_free_count > reserve) {
+			vm_page_t m = vm_page_grab();
+			if (m == VM_PAGE_NULL) {
+				break;
+			}
+			m->vmp_snext = batch_head;
+			if (batch_tail == VM_PAGE_NULL) {
+				batch_tail = m;
+			}
+			batch_head = m;
+			batch_cnt++;
+			grabbed++;
+		}
+		if (batch_cnt == 0) {
+			break;
+		}
+		naios_hvc_report_slist(batch_head);
+		batch_tail->vmp_snext = held_all;
+		held_all = batch_head;
+	}
+
+	if (held_all != VM_PAGE_NULL) {
+		/* Returned while naios_sweep_in_progress==1 so vm_page_free_list won't re-report. */
+		vm_page_free_list(held_all, FALSE);
+	}
+
+	os_atomic_store(&naios_sweep_in_progress, 0, release);
+	uint64_t after_pages = os_atomic_load(&naios_free_page_reported_pages, relaxed);
+	return (after_pages >= before_pages) ? (after_pages - before_pages) : 0;
+}
+
+void
+naios_free_page_report_init(void)
+{
+	PE_parse_boot_argn("naios.free_page_report",
+	    &naios_free_page_report, sizeof(naios_free_page_report));
+	if (naios_free_page_report) {
+		boolean_t ok = naios_free_page_report_probe();
+		printf("naios: free_page_report=%u hvc_ready=%u\n",
+		    naios_free_page_report, ok ? 1 : 0);
+	}
+}
+
 void
 vm_page_free_list(vm_page_t freeq, bool prepare_object)
 {
@@ -6052,6 +6251,12 @@ vm_page_free_list(vm_page_t freeq, bool prepare_object)
 		}
 
 		if (list.vmpl_count) {
+			if (os_atomic_load(&naios_free_page_report, relaxed) &&
+			    os_atomic_load(&naios_free_page_report_ready, relaxed) &&
+			    list.vmpl_count >= 16 &&
+			    !os_atomic_load(&naios_sweep_in_progress, relaxed)) {
+				naios_hvc_report_slist(list.vmpl_head);
+			}
 			vm_page_free_queue_enter_list(list, VMP_RELEASE_NONE);
 		}
 	}

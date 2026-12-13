@@ -6038,6 +6038,10 @@ naios_filecache_trim_thread(void *param __unused, wait_result_t wr __unused)
 	}
 }
 
+extern void naios_free_page_report_init(void);
+extern uint32_t naios_free_page_report;
+extern uint64_t naios_free_page_report_sweep(uint32_t max_mb);
+
 static void
 naios_filecache_start(void)
 {
@@ -6047,6 +6051,8 @@ naios_filecache_start(void)
 	    &naios_file_cache_max_mb, sizeof(naios_file_cache_max_mb));
 	PE_parse_boot_argn("naios.speculative_max_mb",
 	    &naios_speculative_max_mb, sizeof(naios_speculative_max_mb));
+
+	naios_free_page_report_init();
 
 	if (naios_file_cache_max_mb > 0) {
 		vm_pageout_state.vm_page_speculative_percentage = 1;

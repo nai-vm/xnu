@@ -4813,6 +4813,51 @@ SYSCTL_UINT(_vm, OID_AUTO, naios_speculative_max_mb,
 SYSCTL_QUAD(_vm, OID_AUTO, naios_file_cache_reclaimed_pages,
     CTLFLAG_RD | CTLFLAG_LOCKED, &naios_file_cache_reclaimed_pages, "naiOS reclaimed file-cache pages");
 
+extern uint32_t naios_free_page_report;
+extern uint64_t naios_free_page_reported_pages;
+extern uint64_t naios_free_page_report_calls;
+extern boolean_t naios_free_page_report_probe(void);
+extern uint64_t naios_free_page_report_sweep(uint32_t max_mb);
+
+static int
+sysctl_naios_free_page_report SYSCTL_HANDLER_ARGS
+{
+	uint32_t new_value = 0;
+	int changed = 0;
+	int error = sysctl_io_number(req, naios_free_page_report, sizeof(uint32_t), &new_value, &changed);
+	if (error == 0 && changed) {
+		if (new_value != 0) {
+			naios_free_page_report_probe();
+		}
+		os_atomic_store(&naios_free_page_report, new_value ? 1U : 0U, relaxed);
+	}
+	return error;
+}
+
+static int
+sysctl_naios_free_page_report_sweep SYSCTL_HANDLER_ARGS
+{
+	uint32_t req_mb = 0;
+	int changed = 0;
+	int error = sysctl_io_number(req, 0, sizeof(uint32_t), &req_mb, &changed);
+	if (error == 0 && changed && req_mb > 0) {
+		/* Writing 1 = full sweep; writing N > 1 = sweep up to N MiB. */
+		(void)naios_free_page_report_sweep(req_mb == 1 ? 0 : req_mb);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_vm, OID_AUTO, naios_free_page_report,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_naios_free_page_report, "IU", "naiOS HVC free-page reporting enable (0/1)");
+SYSCTL_PROC(_vm, OID_AUTO, naios_free_page_report_sweep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_naios_free_page_report_sweep, "IU", "naiOS trigger one-shot free-page sweep (1=all, N=MiB)");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_free_page_reported_pages,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_free_page_reported_pages, "naiOS HVC reported free pages");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_free_page_report_calls,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_free_page_report_calls, "naiOS HVC free-page report calls");
+
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_30s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_30s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_60s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_60s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_300s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_300s, "");
