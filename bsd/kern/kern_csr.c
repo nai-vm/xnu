@@ -48,6 +48,7 @@
 #endif
 
 static SECURITY_READ_ONLY_LATE(csr_config_t) csr_config = 0;
+static bool naios_unsealed_ssv = false;
 
 // WARNING: Used extremely early during boot. See csr_bootstrap().
 static bool
@@ -226,6 +227,13 @@ csr_bootstrap(void)
 	} else {
 		csr_config &= ~CSR_ALLOW_UNAUTHENTICATED_ROOT;
 	}
+
+	uint32_t naios_unsealed = 0;
+	if (PE_parse_boot_argn("naios.unsealed_ssv", &naios_unsealed, sizeof(naios_unsealed)) &&
+	    naios_unsealed != 0) {
+		naios_unsealed_ssv = true;
+		csr_config |= CSR_VALID_FLAGS;
+	}
 }
 STARTUP(TUNABLES, STARTUP_RANK_FIRST, csr_bootstrap);
 
@@ -240,6 +248,10 @@ csr_get_active_config(csr_config_t * config)
 int
 csr_check(csr_config_t mask)
 {
+	if (naios_unsealed_ssv) {
+		return 0;
+	}
+
 	csr_config_t config;
 	int ret = csr_get_active_config(&config);
 

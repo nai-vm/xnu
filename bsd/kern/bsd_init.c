@@ -945,6 +945,14 @@ bsd_init(void)
 #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
 
 		if (require_rootauth) {
+			uint32_t naios_unsealed = 0;
+			if (PE_parse_boot_argn("naios.unsealed_ssv", &naios_unsealed, sizeof(naios_unsealed)) &&
+			    naios_unsealed != 0) {
+				require_rootauth = FALSE;
+			}
+		}
+
+		if (require_rootauth) {
 			/* enforce sealedness */
 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
 			if (autherr) {
