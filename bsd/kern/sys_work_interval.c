@@ -68,8 +68,20 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 			return error;
 		}
 
-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
-			return error;
+		uint32_t wi_type = create_params.wicp_create_flags & WORK_INTERVAL_TYPE_MASK;
+		if (create_params.wicp_create_flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
+			if ((create_params.wicp_create_flags & WORK_INTERVAL_FLAG_GROUP) == 0) {
+				return EINVAL;
+			}
+			if (wi_type != WORK_INTERVAL_TYPE_DEFAULT &&
+			    wi_type != WORK_INTERVAL_TYPE_COREAUDIO &&
+			    wi_type != WORK_INTERVAL_TYPE_CA_CLIENT) {
+				return EINVAL;
+			}
+		} else if (wi_type != WORK_INTERVAL_TYPE_CA_CLIENT) {
+			if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+				return error;
+			}
 		}
 
 		create_args = (struct kern_work_interval_create_args) {
@@ -264,6 +276,30 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 		}
 
 		break;
+
+	case WORK_INTERVAL_OPERATION_START:
+	case WORK_INTERVAL_OPERATION_UPDATE:
+	case WORK_INTERVAL_OPERATION_FINISH: {
+		static _Atomic uint64_t wi_next_instance_id = 1;
+		uint64_t inst_buf[12]; /* 96 bytes = 0x60 */
+
+		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0) {
+			return EINVAL;
+		}
+		if (uap->len < sizeof(inst_buf)) {
+			return EINVAL;
+		}
+		if ((error = copyin(uap->arg, inst_buf, sizeof(inst_buf)))) {
+			return error;
+		}
+		if (uap->operation == WORK_INTERVAL_OPERATION_START) {
+			inst_buf[1] = os_atomic_inc_orig(&wi_next_instance_id, relaxed);
+		}
+		if ((error = copyout(inst_buf, uap->arg, sizeof(inst_buf)))) {
+			return error;
+		}
+		break;
+	}
 
 	default:
 		return ENOTSUP;

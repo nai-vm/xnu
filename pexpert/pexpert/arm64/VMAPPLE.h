@@ -55,6 +55,7 @@
 #include <pexpert/arm64/apple_arm64_common.h>
 #undef  __ARM64_PMAP_SUBPAGE_L1__
 #undef  __ARM64_PMAP_KERN_SUBPAGE_L1__
+#undef  BTI_ENFORCED
 
 #ifndef ASSEMBLER
 #define PL011_UART

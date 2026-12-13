@@ -296,6 +296,9 @@ int     work_interval_leave(void);
 #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
 #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
 #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
+#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance (96 bytes) */
+#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance (96 bytes) */
+#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance (96 bytes) */
 #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
 #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
 #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
