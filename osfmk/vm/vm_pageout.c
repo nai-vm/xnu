@@ -5744,6 +5744,322 @@ vm_pageout_create_gc_thread(void)
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, vm_pageout_create_gc_thread);
 
+/*
+ * naiOS: bounded UBC file-cache & speculative read-ahead trimmer.
+ * Enabled via boot-arg `naios.file_cache_max_mb=<MB>` or dynamic sysctl
+ * `vm.naios_file_cache_max_mb` (0 = disabled, default XNU behavior).
+ * Only evicts clean, unreferenced, non-wired external (file-backed) and
+ * speculative pages; never touches internal/anonymous pages or triggers swap.
+ */
+uint32_t naios_file_cache_max_mb = 0;
+uint32_t naios_speculative_max_mb = 0;
+uint64_t naios_file_cache_reclaimed_pages = 0;
+static int naios_filecache_event = 0;
+
+void
+naios_filecache_wakeup(void)
+{
+	thread_wakeup((event_t)&naios_filecache_event);
+}
+
+static uint32_t
+naios_reclaim_one_external_page(vm_page_t m, vm_page_t *local_freeq, uint32_t *local_freed)
+{
+	vm_object_t m_object = VM_PAGE_OBJECT(m);
+	int refmod;
+
+	if (m_object == VM_OBJECT_NULL || is_kernel_object(m_object) || m_object->internal) {
+		return 0;
+	}
+	if (!VM_PAGE_PAGEABLE(m) || VM_PAGE_WIRED(m) || m->vmp_busy ||
+	    m->vmp_cleaning || m->vmp_free_when_done || m->vmp_laundry ||
+	    m->vmp_dirty || m->vmp_precious || m->vmp_on_specialq) {
+		return 0;
+	}
+
+	vm_page_queues_remove(m, TRUE);
+
+	if (!vm_object_lock_try_scan(m_object)) {
+		vm_page_enqueue_inactive(m, FALSE);
+		return 0;
+	}
+
+	if (VM_PAGE_WIRED(m) || m->vmp_busy || m->vmp_cleaning ||
+	    m->vmp_free_when_done || m->vmp_laundry || m->vmp_dirty ||
+	    m->vmp_precious || m_object->internal) {
+		if (!VM_PAGE_WIRED(m) && !m->vmp_cleaning && !m->vmp_free_when_done) {
+			vm_page_enqueue_inactive(m, FALSE);
+		}
+		vm_object_unlock(m_object);
+		return 0;
+	}
+
+	if (m->vmp_reference == FALSE && m->vmp_pmapped == TRUE) {
+		refmod = pmap_get_refmod(VM_PAGE_GET_PHYS_PAGE(m));
+		if (refmod & VM_MEM_REFERENCED) {
+			m->vmp_reference = TRUE;
+		}
+		if (refmod & VM_MEM_MODIFIED) {
+			SET_PAGE_DIRTY(m, FALSE);
+		}
+	}
+
+	if (m->vmp_dirty || m->vmp_precious) {
+		vm_page_enqueue_inactive(m, FALSE);
+		vm_object_unlock(m_object);
+		return 0;
+	}
+
+	if (m->vmp_reference && !m->vmp_no_cache) {
+		vm_page_activate(m);
+		vm_object_unlock(m_object);
+		return 0;
+	}
+
+	if (m->vmp_pmapped == TRUE) {
+		refmod = pmap_disconnect(VM_PAGE_GET_PHYS_PAGE(m));
+		if (refmod & VM_MEM_MODIFIED) {
+			SET_PAGE_DIRTY(m, FALSE);
+			vm_page_enqueue_inactive(m, FALSE);
+			vm_object_unlock(m_object);
+			return 0;
+		}
+	}
+
+	m->vmp_busy = TRUE;
+	if (m->vmp_tabled) {
+		vm_page_remove(m);
+	}
+	assert(m->vmp_pageq.next == 0 && m->vmp_pageq.prev == 0);
+	m->vmp_snext = *local_freeq;
+	*local_freeq = m;
+	(*local_freed)++;
+
+	vm_object_unlock(m_object);
+	return 1;
+}
+
+static void
+naios_filecache_trim_once(uint32_t limit_pages, uint32_t spec_limit_pages)
+{
+	uint32_t target_pages = (limit_pages * 7) / 8;
+	uint32_t budget = 2048;
+	uint32_t reclaimed = 0;
+	vm_page_t local_freeq = NULL;
+	uint32_t local_freed = 0;
+
+	vm_page_lock_queues();
+
+	/* Phase 0: evict unreferenced closed file VM objects from cache (requires vm_page_queue_lock). */
+	if (vm_page_pageable_external_count > limit_pages) {
+		int evicted = vm_object_cache_evict(64, 16);
+		if (evicted > 0) {
+			os_atomic_add(&naios_file_cache_reclaimed_pages, (uint64_t)evicted, relaxed);
+		}
+	}
+
+	/* Phase 1: reclaim speculative read-ahead pages above spec_limit_pages. */
+	struct vm_speculative_age_q *sq = &vm_page_queue_speculative[VM_PAGE_SPECULATIVE_AGED_Q];
+	uint32_t spec_scanned = 0;
+	while (vm_page_speculative_count > spec_limit_pages &&
+	    reclaimed < budget && spec_scanned < budget * 2) {
+		if (vm_page_queue_empty(&sq->age_q)) {
+			boolean_t aged = FALSE;
+			for (int i = VM_PAGE_MIN_SPECULATIVE_AGE_Q; i <= vm_page_max_speculative_age_q; i++) {
+				struct vm_speculative_age_q *aq = &vm_page_queue_speculative[i];
+				if (!vm_page_queue_empty(&aq->age_q)) {
+					vm_page_speculate_ageit(aq);
+					aged = TRUE;
+					break;
+				}
+			}
+			if (!aged) {
+				break;
+			}
+		}
+		if (vm_page_queue_empty(&sq->age_q)) {
+			break;
+		}
+		vm_page_t m = (vm_page_t)vm_page_queue_first(&sq->age_q);
+		spec_scanned++;
+		if (naios_reclaim_one_external_page(m, &local_freeq, &local_freed)) {
+			reclaimed++;
+		} else if (m->vmp_q_state == VM_PAGE_ON_SPECULATIVE_Q) {
+			/* Move skipped page off speculative head so we do not spin on it. */
+			vm_page_queues_remove(m, TRUE);
+			vm_page_enqueue_inactive(m, FALSE);
+		}
+		if (local_freed >= 64) {
+			vm_page_unlock_queues();
+			vm_page_free_list(local_freeq, TRUE);
+			os_atomic_add(&naios_file_cache_reclaimed_pages, (uint64_t)local_freed, relaxed);
+			local_freeq = NULL;
+			local_freed = 0;
+			vm_page_lock_queues();
+		}
+	}
+
+	/* Phase 2: reclaim clean, unreferenced inactive external pages. */
+	uint32_t inactive_scanned = 0;
+	uint32_t inactive_freed = 0;
+	while (vm_page_pageable_external_count > target_pages &&
+	    reclaimed < budget && inactive_scanned < 16384) {
+		if (vm_page_queue_empty(&vm_page_queue_inactive)) {
+			break;
+		}
+		vm_page_t m = (vm_page_t)vm_page_queue_first(&vm_page_queue_inactive);
+		vm_page_t next = NULL;
+
+		while (!vm_page_queue_end(&vm_page_queue_inactive, (vm_page_queue_entry_t)m) &&
+		    vm_page_pageable_external_count > target_pages &&
+		    reclaimed < budget && inactive_scanned < 16384) {
+			next = (vm_page_t)vm_page_queue_next(&m->vmp_pageq);
+			inactive_scanned++;
+
+			if (naios_reclaim_one_external_page(m, &local_freeq, &local_freed)) {
+				reclaimed++;
+				inactive_freed++;
+				if (local_freed >= 64) {
+					break;
+				}
+			}
+			m = next;
+		}
+
+		if (local_freed > 0) {
+			vm_page_unlock_queues();
+			vm_page_free_list(local_freeq, TRUE);
+			os_atomic_add(&naios_file_cache_reclaimed_pages, (uint64_t)local_freed, relaxed);
+			local_freeq = NULL;
+			local_freed = 0;
+			vm_page_lock_queues();
+		} else {
+			break;
+		}
+	}
+
+	if (local_freeq != NULL) {
+		vm_page_unlock_queues();
+		vm_page_free_list(local_freeq, TRUE);
+		os_atomic_add(&naios_file_cache_reclaimed_pages, (uint64_t)local_freed, relaxed);
+		local_freeq = NULL;
+		local_freed = 0;
+		vm_page_lock_queues();
+	}
+
+	/*
+	 * Phase 3: second-chance LRU aging of active external pages.
+	 * If external count is still above limit and inactive yielded few pages,
+	 * clear reference bits and deactivate a bounded batch of active external
+	 * pages so cold pages are reclaimed on the next pass while hot pages stay.
+	 */
+	if (vm_page_pageable_external_count > limit_pages && inactive_freed < 64 &&
+	    !vm_page_queue_empty(&vm_page_queue_active)) {
+		uint32_t demoted = 0;
+		uint32_t active_scanned = 0;
+		vm_page_t m = (vm_page_t)vm_page_queue_first(&vm_page_queue_active);
+
+		while (!vm_page_queue_end(&vm_page_queue_active, (vm_page_queue_entry_t)m) &&
+		    demoted < 512 && active_scanned < 2048) {
+			vm_page_t next = (vm_page_t)vm_page_queue_next(&m->vmp_pageq);
+			vm_object_t m_object = VM_PAGE_OBJECT(m);
+			active_scanned++;
+
+			if (m_object != VM_OBJECT_NULL && !is_kernel_object(m_object) &&
+			    !m_object->internal && VM_PAGE_PAGEABLE(m) &&
+			    !VM_PAGE_WIRED(m) && !m->vmp_busy && !m->vmp_on_specialq) {
+				vm_page_queues_remove(m, TRUE);
+				if (vm_object_lock_try_scan(m_object)) {
+					if (!VM_PAGE_WIRED(m) && !m->vmp_busy && !m_object->internal) {
+						if (m->vmp_pmapped) {
+							pmap_clear_reference(VM_PAGE_GET_PHYS_PAGE(m));
+						}
+						m->vmp_reference = FALSE;
+						vm_page_deactivate_internal(m, FALSE);
+						demoted++;
+					} else if (!VM_PAGE_WIRED(m)) {
+						vm_page_activate(m);
+					}
+					vm_object_unlock(m_object);
+				} else {
+					vm_page_activate(m);
+				}
+			}
+			m = next;
+		}
+	}
+
+	vm_page_unlock_queues();
+}
+
+OS_NORETURN
+static void
+naios_filecache_trim_thread(void *param __unused, wait_result_t wr __unused)
+{
+	for (;;) {
+		uint32_t max_mb = os_atomic_load(&naios_file_cache_max_mb, relaxed);
+		if (max_mb == 0) {
+			assert_wait((event_t)&naios_filecache_event, THREAD_UNINT);
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+
+		uint32_t limit_pages = (uint32_t)(((uint64_t)max_mb << 20) >> PAGE_SHIFT);
+		uint32_t spec_mb = os_atomic_load(&naios_speculative_max_mb, relaxed);
+		uint32_t spec_limit_pages;
+		if (spec_mb > 0) {
+			spec_limit_pages = (uint32_t)(((uint64_t)spec_mb << 20) >> PAGE_SHIFT);
+		} else {
+			spec_limit_pages = limit_pages / 8;
+			if (spec_limit_pages < 512) {
+				spec_limit_pages = 512;
+			}
+			if (spec_limit_pages > 2048) {
+				spec_limit_pages = 2048;
+			}
+		}
+
+		vm_pageout_state.vm_page_speculative_percentage = 1;
+
+		boolean_t did_trim = FALSE;
+		if (vm_page_speculative_count > spec_limit_pages ||
+		    vm_page_pageable_external_count > limit_pages) {
+			naios_filecache_trim_once(limit_pages, spec_limit_pages);
+			did_trim = TRUE;
+		}
+
+		uint32_t sleep_ms = (did_trim &&
+		    (vm_page_speculative_count > spec_limit_pages ||
+		    vm_page_pageable_external_count > limit_pages)) ? 100 : 1000;
+		uint64_t deadline;
+		clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
+		assert_wait_deadline((event_t)&naios_filecache_event, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
+static void
+naios_filecache_start(void)
+{
+	thread_t thread;
+
+	PE_parse_boot_argn("naios.file_cache_max_mb",
+	    &naios_file_cache_max_mb, sizeof(naios_file_cache_max_mb));
+	PE_parse_boot_argn("naios.speculative_max_mb",
+	    &naios_speculative_max_mb, sizeof(naios_speculative_max_mb));
+
+	if (naios_file_cache_max_mb > 0) {
+		vm_pageout_state.vm_page_speculative_percentage = 1;
+		printf("naios: file_cache_max_mb=%u speculative_max_mb=%u vm_compressor_mode=%u\n",
+		    naios_file_cache_max_mb, naios_speculative_max_mb, vm_compressor_mode);
+	}
+
+	if (kernel_thread_start((thread_continue_t)naios_filecache_trim_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "VM_naios_filecache_trim");
+		thread_deallocate(thread);
+	}
+}
+
 void
 vm_pageout(void)
 {
@@ -5975,6 +6291,8 @@ vm_pageout(void)
 #if __arm64__
 //	vm_tests();
 #endif /* __arm64__ */
+
+	naios_filecache_start();
 
 	vm_pageout_continue();
 

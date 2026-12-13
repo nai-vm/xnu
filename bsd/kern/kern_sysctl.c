@@ -4787,6 +4787,32 @@ SYSCTL_INT(_vm, OID_AUTO, compressor_sample_max_in_msecs, CTLFLAG_RW | CTLFLAG_L
 SYSCTL_INT(_vm, OID_AUTO, compressor_thrashing_threshold_per_10msecs, CTLFLAG_RW | CTLFLAG_LOCKED, &compressor_thrashing_threshold_per_10msecs, 0, "");
 SYSCTL_INT(_vm, OID_AUTO, compressor_thrashing_min_per_10msecs, CTLFLAG_RW | CTLFLAG_LOCKED, &compressor_thrashing_min_per_10msecs, 0, "");
 
+extern uint32_t naios_file_cache_max_mb;
+extern uint32_t naios_speculative_max_mb;
+extern uint64_t naios_file_cache_reclaimed_pages;
+extern void naios_filecache_wakeup(void);
+
+static int
+sysctl_naios_file_cache_max_mb SYSCTL_HANDLER_ARGS
+{
+	uint32_t new_value = 0;
+	int changed = 0;
+	int error = sysctl_io_number(req, naios_file_cache_max_mb, sizeof(uint32_t), &new_value, &changed);
+	if (error == 0 && changed) {
+		os_atomic_store(&naios_file_cache_max_mb, new_value, relaxed);
+		naios_filecache_wakeup();
+	}
+	return error;
+}
+
+SYSCTL_PROC(_vm, OID_AUTO, naios_file_cache_max_mb,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_naios_file_cache_max_mb, "IU", "naiOS UBC file cache cap in MiB (0 = disabled)");
+SYSCTL_UINT(_vm, OID_AUTO, naios_speculative_max_mb,
+    CTLFLAG_RW | CTLFLAG_LOCKED, &naios_speculative_max_mb, 0, "naiOS speculative queue cap in MiB (0 = auto)");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_file_cache_reclaimed_pages,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_file_cache_reclaimed_pages, "naiOS reclaimed file-cache pages");
+
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_30s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_30s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_60s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_60s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_300s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_300s, "");
