@@ -103,6 +103,7 @@
 #include <vm/memory_object.h>
 #include <vm/vm_purgeable_internal.h>
 #include <vm/vm_compressor_internal.h>
+#include <vm/naios_vm_opt.h>
 #include <vm/vm_iokit.h>
 #include <vm/vm_object_internal.h>
 #if HAS_MTE
@@ -389,7 +390,13 @@ SECURITY_READ_ONLY_LATE(ppnum_t)   vm_pages_first_pnum;
 SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage;
 SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage_end;
 #endif /* HAS_MTE */
-#if CONFIG_SPTM
+#if CONFIG_SPTM || (defined(__arm64__) && XNU_VM_HAS_LINEAR_PAGES_ARRAY)
+#define XNU_VM_HAS_FREE_MASKS 1
+#else
+#define XNU_VM_HAS_FREE_MASKS 0
+#endif
+
+#if XNU_VM_HAS_FREE_MASKS
 /*
  * When used, these 128bit (MAX_COLORS bits) masks represent a "cluster"
  * of contiguous free physical pages.
@@ -404,9 +411,20 @@ SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage_end;
  * pages naturally.
  */
 static_assert(XNU_VM_HAS_LINEAR_PAGES_ARRAY);
+#if CONFIG_SPTM
 SECURITY_READ_ONLY_LATE(__uint128_t *) _vm_pages_free_masks;
 SECURITY_READ_ONLY_LATE(int8_t *)      _vm_pages_free_enqueue_idx;
+#else
+/* Kept in plain __DATA to respect the 25F71 __DATA_CONST size ceiling. */
+__uint128_t *_vm_pages_free_masks = NULL;
+int8_t      *_vm_pages_free_enqueue_idx = NULL;
+__uint128_t *_vm_pages_reported_masks = NULL;
+uint32_t     _vm_pages_free_masks_len = 0;
+uint32_t     naios_free_masks_enable = NAIOS_DEFAULT_FREE_MASKS;
+uint32_t     naios_free_masks_lifo = NAIOS_DEFAULT_FREE_MASKS_LIFO;
+uint32_t     naios_sweep_min_run_pages = NAIOS_DEFAULT_SWEEP_MIN_RUN_PAGES; /* 128 KiB @ 16 KiB pages */
 #endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 
 
 /*
@@ -854,13 +872,16 @@ vm_page_free_queue_foreach(vm_page_free_queue_t queue, void (^block)(vm_page_t))
 }
 
 #endif /* HIBERNATION */
-#if CONFIG_SPTM
+#if XNU_VM_HAS_FREE_MASKS
 
 static inline uint32_t
 vm_pages_free_mask_len(void)
 {
 	extern pmap_paddr_t real_avail_end;
 
+	if (atop(real_avail_end) <= pmap_first_pnum) {
+		return 0;
+	}
 	uint64_t pnums = atop(real_avail_end) - pmap_first_pnum;
 	static_assert(8 * sizeof(__uint128_t) == MAX_COLORS);
 	return (uint32_t)((pnums + MAX_COLORS - 1) / MAX_COLORS);
@@ -878,14 +899,18 @@ vm_pages_free_mask_index(ppnum_t pnum)
 	return (pnum - pmap_first_pnum) / MAX_COLORS;
 }
 
+#if CONFIG_SPTM
 __pure2
+#endif
 static inline __uint128_t *
 vm_pages_free_masks(void)
 {
 	return _vm_pages_free_masks;
 }
 
+#if CONFIG_SPTM
 __pure2
+#endif
 static inline bitmap_t *
 vm_pages_free_masks_as_bitmap(uint32_t index)
 {
@@ -901,7 +926,9 @@ vm_pages_free_masks_as_bitmap(uint32_t index)
 	return (bitmap_t *)(_vm_pages_free_masks + index);
 }
 
+#if CONFIG_SPTM
 __pure2
+#endif
 static inline int8_t *
 vm_pages_free_enqueue_idx(uint32_t index)
 {
@@ -952,7 +979,17 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
 	bitmap_clear(vm_pages_free_masks_as_bitmap(index), bit);
 }
 
-#endif /* CONFIG_SPTM */
+#if !CONFIG_SPTM
+static inline void
+vm_pages_reported_mask_clear(uint32_t index, int8_t bit)
+{
+	if (_vm_pages_reported_masks) {
+		bitmap_clear((bitmap_t *)(_vm_pages_reported_masks + index), bit);
+	}
+}
+#endif /* !CONFIG_SPTM */
+
+#endif /* XNU_VM_HAS_FREE_MASKS */
 
 __attribute__((always_inline))
 void
@@ -1031,18 +1068,28 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
 
 	color = VM_PAGE_GET_COLOR_PNUM(pnum);
 	queue = vm_page_free_queue_for_class(class, color);
-#if CONFIG_SPTM
+#if XNU_VM_HAS_FREE_MASKS
 	if (class == VM_MEMORY_CLASS_REGULAR && vm_pages_free_masks()) {
 		uint32_t index = vm_pages_free_mask_index(pnum);
 		int8_t   bit   = vm_pages_free_mask_bit(pnum);
 
 		if (vm_pages_free_masks()[index] == 0) {
-			vm_page_queue_enter(queue, mem, vmp_pageq);
+#if !CONFIG_SPTM
+			if (naios_free_masks_lifo && startup_phase >= STARTUP_SUB_KMEM) {
+				vm_page_queue_enter_first(queue, mem, vmp_pageq);
+			} else
+#endif /* !CONFIG_SPTM */
+			{
+				vm_page_queue_enter(queue, mem, vmp_pageq);
+			}
 			*vm_pages_free_enqueue_idx(index) = bit;
 		}
 		vm_pages_free_mask_set(index, bit);
+#if !CONFIG_SPTM
+		vm_pages_reported_mask_clear(index, bit);
+#endif /* !CONFIG_SPTM */
 	} else
-#endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 	if (enter_first) {
 		vm_page_queue_enter_first(queue, mem, vmp_pageq);
 	} else {
@@ -1595,12 +1642,15 @@ vm_page_free_queue_remove(
 
 	color = VM_PAGE_GET_COLOR_PNUM(pnum);
 	queue = vm_page_free_queue_for_class(class, color);
-#if CONFIG_SPTM
+#if XNU_VM_HAS_FREE_MASKS
 	if (class == VM_MEMORY_CLASS_REGULAR && vm_pages_free_masks()) {
 		uint32_t index = vm_pages_free_mask_index(pnum);
 		int8_t   bit   = vm_pages_free_mask_bit(pnum);
 
 		vm_pages_free_mask_clear(index, bit);
+#if !CONFIG_SPTM
+		vm_pages_reported_mask_clear(index, bit);
+#endif /* !CONFIG_SPTM */
 		if (*vm_pages_free_enqueue_idx(index) == bit) {
 			vm_page_queue_remove(queue, mem, vmp_pageq);
 			bit = vm_pages_free_mask_next_bit(index, bit);
@@ -1616,7 +1666,7 @@ vm_page_free_queue_remove(
 			}
 		}
 	} else
-#endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 	{
 		vm_page_queue_remove(queue, mem, vmp_pageq);
 	}
@@ -1718,8 +1768,8 @@ vm_page_free_queue_grab(
 			vm_page_queue_remove_first(queue, mem, vmp_pageq);
 		}
 
-#if CONFIG_SPTM
-		if (vm_pages_free_masks()) {
+#if XNU_VM_HAS_FREE_MASKS
+		if (class == VM_MEMORY_CLASS_REGULAR && vm_pages_free_masks()) {
 			ppnum_t   pnum       = VM_PAGE_GET_PHYS_PAGE(mem);
 			ppnum_t   first_pnum = pnum & -MAX_COLORS;
 			uint32_t  index      = vm_pages_free_mask_index(pnum);
@@ -1727,6 +1777,9 @@ vm_page_free_queue_grab(
 
 			for (;;) {
 				vm_pages_free_mask_clear(index, bit);
+#if !CONFIG_SPTM
+				vm_pages_reported_mask_clear(index, bit);
+#endif /* !CONFIG_SPTM */
 				mem->vmp_q_state = q_state;
 				vm_page_list_push(&list, mem);
 
@@ -1752,7 +1805,7 @@ vm_page_free_queue_grab(
 				vm_page_queue_enter_first(queue, mem, vmp_pageq);
 			}
 		} else
-#endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 		{
 			/* Set the page to the client's desired queue state. */
 			mem->vmp_q_state = q_state;
@@ -2649,17 +2702,47 @@ pmap_startup(
 #if HAS_MTE
 	if (!mte_enabled())
 #endif /* HAS_MTE */
-#if CONFIG_SPTM
+#if XNU_VM_HAS_FREE_MASKS
 	{
-		uint32_t count = vm_pages_free_mask_len();
+#if !CONFIG_SPTM
+		PE_parse_boot_argn("naios.free_masks",
+		    &naios_free_masks_enable, sizeof(naios_free_masks_enable));
+		PE_parse_boot_argn("naios.free_masks_lifo",
+		    &naios_free_masks_lifo, sizeof(naios_free_masks_lifo));
+		PE_parse_boot_argn("naios.sweep_min_run_pages",
+		    &naios_sweep_min_run_pages, sizeof(naios_sweep_min_run_pages));
+		if (naios_sweep_min_run_pages < 1) {
+			naios_sweep_min_run_pages = 1;
+		} else if (naios_sweep_min_run_pages > MAX_COLORS) {
+			naios_sweep_min_run_pages = MAX_COLORS;
+		}
+		if (naios_free_masks_enable &&
+		    (pmap_first_pnum & (MAX_COLORS - 1)) == 0)
+#endif /* !CONFIG_SPTM */
+		{
+			uint32_t count = vm_pages_free_mask_len();
 
-		_vm_pages_free_masks = pmap_steal_memory(count *
-		    sizeof(__uint128_t), sizeof(__uint128_t));
-		_vm_pages_free_enqueue_idx = pmap_steal_memory(count, sizeof(uint8_t));
-		bzero(_vm_pages_free_masks, count * sizeof(__uint128_t));
-		memset(_vm_pages_free_enqueue_idx, 0xff, count);
+			if (count > 0) {
+				_vm_pages_free_masks = pmap_steal_memory(count *
+				    sizeof(__uint128_t), sizeof(__uint128_t));
+				_vm_pages_free_enqueue_idx = pmap_steal_memory(count,
+				    sizeof(uint8_t));
+				bzero(_vm_pages_free_masks, count * sizeof(__uint128_t));
+				memset(_vm_pages_free_enqueue_idx, 0xff, count);
+#if !CONFIG_SPTM
+				_vm_pages_reported_masks = pmap_steal_memory(count *
+				    sizeof(__uint128_t), sizeof(__uint128_t));
+				bzero(_vm_pages_reported_masks,
+				    count * sizeof(__uint128_t));
+				_vm_pages_free_masks_len = count;
+#endif /* !CONFIG_SPTM */
+				if (virtual_space_start != virtual_space_end) {
+					virtual_space_start = round_page(virtual_space_start);
+				}
+			}
+		}
 	}
-#endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 #else
 	mem_sz  = ptoa(pmap_free_pages());
 #endif
@@ -5908,6 +5991,10 @@ vm_page_free_prepare_object(vm_page_t mem)
  *	Keep in sync with vm_page_free_list().
  */
 
+extern uint32_t naios_free_page_report;
+extern uint64_t naios_unreported_freed_pages;
+static uint32_t naios_sweep_in_progress = 0;
+
 void
 vm_page_release(vm_page_t mem, vmp_release_options_t options)
 {
@@ -5926,6 +6013,11 @@ vm_page_release(vm_page_t mem, vmp_release_options_t options)
 
 	pmap_clear_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem));
 
+
+	if (os_atomic_load(&naios_free_page_report, relaxed) &&
+	    !os_atomic_load(&naios_sweep_in_progress, relaxed)) {
+		os_atomic_inc(&naios_unreported_freed_pages, relaxed);
+	}
 
 	vm_page_free_queue_enter_list(vm_page_list_for_page(mem), options);
 }
@@ -6012,11 +6104,11 @@ vm_page_free_unlocked(vm_page_t mem)
  * Kept in plain __DATA (never __DATA_CONST / TUNABLE) to respect the
  * 25F71 com.apple.kernel __DATA_CONST size ceiling.
  */
-uint32_t naios_free_page_report = 0;
+uint32_t naios_free_page_report = NAIOS_DEFAULT_FREE_PAGE_REPORT;
 uint32_t naios_free_page_report_ready = 0;
 uint64_t naios_free_page_reported_pages = 0;
 uint64_t naios_free_page_report_calls = 0;
-static uint32_t naios_sweep_in_progress = 0;
+uint64_t naios_unreported_freed_pages = 0;
 
 struct naios_hvc_range {
 	uint64_t gpa;
@@ -6050,6 +6142,7 @@ naios_hvc_call(uint64_t op, uint64_t arg1, uint64_t arg2)
 
 boolean_t naios_free_page_report_probe(void);
 uint64_t naios_free_page_report_sweep(uint32_t max_mb);
+boolean_t naios_free_page_report_tick(void);
 void naios_free_page_report_init(void);
 
 boolean_t
@@ -6139,6 +6232,257 @@ naios_hvc_report_slist(vm_page_t head)
 	}
 }
 
+#if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
+static inline __uint128_t
+naios_u128_run_mask(uint8_t start, uint8_t len)
+{
+	if (len >= MAX_COLORS) {
+		return ~(__uint128_t)0;
+	}
+	return (((__uint128_t)1 << len) - 1) << start;
+}
+
+static inline uint8_t
+naios_u128_ctz(__uint128_t v)
+{
+	uint64_t lo = (uint64_t)v;
+	if (lo != 0) {
+		return (uint8_t)__builtin_ctzll(lo);
+	}
+	return (uint8_t)(64 + __builtin_ctzll((uint64_t)(v >> 64)));
+}
+
+static uint64_t
+naios_free_page_report_sweep_masks(uint64_t max_pages)
+{
+	struct naios_isolated_run {
+		uint32_t index;
+		uint8_t  bit_start;
+		uint8_t  len;
+	};
+	struct naios_isolated_run runs[32];
+	struct naios_hvc_range ranges[32];
+
+	const uint32_t count = _vm_pages_free_masks_len;
+	uint32_t min_run = naios_sweep_min_run_pages;
+	if (min_run < 1) {
+		min_run = 1;
+	} else if (min_run > MAX_COLORS) {
+		min_run = MAX_COLORS;
+	}
+
+	/*
+	 * Each batch isolates at most 1024 pages (16 MiB) for a single HVC and
+	 * returns them immediately, so a 32 MiB reserve above free_target
+	 * protects concurrent allocators while letting 100% of free clusters
+	 * be swept monotonically from 0..count-1.
+	 */
+	const uint32_t reserve = vm_page_free_target + 2048;
+	uint32_t cur_idx = 0;
+	uint64_t total_swept = 0;
+	bool stop = false;
+
+	while (cur_idx < count && total_swept < max_pages && !stop) {
+		uint32_t nruns = 0;
+		uint32_t nranges = 0;
+		uint32_t batch_pages = 0;
+		bool batch_full = false;
+
+		vm_free_page_lock_spin();
+
+		while (cur_idx < count && nruns < 32 && batch_pages < 1024 &&
+		    total_swept + batch_pages < max_pages && !stop && !batch_full) {
+			__uint128_t fmask = _vm_pages_free_masks[cur_idx];
+			if (fmask == 0) {
+				cur_idx++;
+				continue;
+			}
+			__uint128_t rmask = _vm_pages_reported_masks[cur_idx];
+			if ((fmask & ~rmask) == 0) {
+				cur_idx++;
+				continue;
+			}
+			if (vm_page_free_count <= reserve + min_run) {
+				stop = true;
+				break;
+			}
+
+			__uint128_t rem = fmask;
+			bool cluster_done = true;
+
+			while (rem != 0) {
+				uint8_t start = naios_u128_ctz(rem);
+				__uint128_t shifted = rem >> start;
+				__uint128_t inv = ~shifted;
+				uint8_t run_len;
+				if (inv == 0) {
+					run_len = (uint8_t)(MAX_COLORS - start);
+				} else {
+					run_len = naios_u128_ctz(inv);
+					if ((uint32_t)start + (uint32_t)run_len > MAX_COLORS) {
+						run_len = (uint8_t)(MAX_COLORS - start);
+					}
+				}
+				__uint128_t run_mask = naios_u128_run_mask(start, run_len);
+				rem &= ~run_mask;
+
+				if (run_len < min_run) {
+					continue;
+				}
+				__uint128_t unrep = run_mask & ~rmask;
+				if (unrep == 0) {
+					continue;
+				}
+				uint32_t unrep_cnt =
+				    (uint32_t)__builtin_popcountll((uint64_t)unrep) +
+				    (uint32_t)__builtin_popcountll((uint64_t)(unrep >> 64));
+				if (unrep_cnt < min_run && fmask != ~(__uint128_t)0) {
+					continue;
+				}
+
+				if (total_swept + batch_pages + run_len > max_pages) {
+					cluster_done = false;
+					stop = true;
+					break;
+				}
+				if (nruns >= 32 || batch_pages + run_len > 1024) {
+					cluster_done = false;
+					batch_full = true;
+					break;
+				}
+				if (vm_page_free_count <= reserve + run_len) {
+					cluster_done = false;
+					stop = true;
+					break;
+				}
+
+				ppnum_t first_pnum = pmap_first_pnum +
+				    (ppnum_t)(cur_idx * MAX_COLORS);
+				int8_t enq = *vm_pages_free_enqueue_idx(cur_idx);
+				bool enq_taken = (enq >= 0 &&
+				    (uint32_t)enq >= (uint32_t)start &&
+				    (uint32_t)enq < (uint32_t)start + (uint32_t)run_len);
+
+				if (enq_taken) {
+					ppnum_t enq_pnum = first_pnum + (ppnum_t)enq;
+					vm_page_t enq_mem = vm_page_find_canonical(enq_pnum);
+					vm_page_queue_t enq_q = vm_page_free_queue_for_class(
+					    VM_MEMORY_CLASS_REGULAR,
+					    VM_PAGE_GET_COLOR_PNUM(enq_pnum));
+					vm_page_queue_remove(enq_q, enq_mem, vmp_pageq);
+				}
+
+				_vm_pages_free_masks[cur_idx] &= ~run_mask;
+				_vm_pages_reported_masks[cur_idx] &= ~run_mask;
+
+				if (enq_taken) {
+					int8_t next_b = vm_pages_free_mask_next_bit(cur_idx,
+					    (int8_t)(((uint32_t)start + (uint32_t)run_len) &
+					    (MAX_COLORS - 1)));
+					*vm_pages_free_enqueue_idx(cur_idx) = next_b;
+					if (next_b != -1) {
+						assert(vm_pages_free_mask_test(cur_idx, next_b));
+						ppnum_t npnum = first_pnum + (ppnum_t)next_b;
+						vm_page_t nmem = vm_page_find_canonical(npnum);
+						vm_page_queue_t nq = vm_page_free_queue_for_class(
+						    VM_MEMORY_CLASS_REGULAR,
+						    VM_PAGE_GET_COLOR_PNUM(npnum));
+						vm_page_queue_enter(nq, nmem, vmp_pageq);
+					}
+				}
+
+				for (uint32_t b = start; b < (uint32_t)start + (uint32_t)run_len; b++) {
+					vm_page_t m = vm_page_find_canonical(first_pnum + b);
+					assert(m->vmp_q_state == VM_PAGE_ON_FREE_Q);
+					m->vmp_q_state = VM_PAGE_NOT_ON_Q;
+				}
+
+				VM_COUNTER_SUB(&vm_page_queue_free.vmpfq_count, run_len);
+				VM_COUNTER_SUB(&vm_page_free_count, run_len);
+
+				runs[nruns].index = cur_idx;
+				runs[nruns].bit_start = start;
+				runs[nruns].len = run_len;
+				nruns++;
+				batch_pages += run_len;
+
+				uint64_t gpa = ((uint64_t)(first_pnum + start)) << PAGE_SHIFT;
+				uint64_t byte_len = ((uint64_t)run_len) << PAGE_SHIFT;
+				if (nranges > 0 &&
+				    ranges[nranges - 1].gpa + ranges[nranges - 1].len == gpa) {
+					ranges[nranges - 1].len += byte_len;
+				} else {
+					ranges[nranges].gpa = gpa;
+					ranges[nranges].len = byte_len;
+					nranges++;
+				}
+			}
+
+			if (cluster_done) {
+				cur_idx++;
+			}
+		}
+
+		vm_free_page_unlock();
+
+		if (nruns == 0) {
+			break;
+		}
+
+		/* Report coalesced contiguous >=128 KiB extents outside the free lock. */
+		naios_hvc_flush_ranges(ranges, nranges);
+
+		/*
+		 * Return isolated runs to the TAIL of the free queues (keeping hot
+		 * runtime-freed clusters at HEAD) and mark them reported.
+		 */
+		vm_free_page_lock_spin();
+		for (uint32_t i = 0; i < nruns; i++) {
+			uint32_t idx = runs[i].index;
+			uint8_t start = runs[i].bit_start;
+			uint8_t len = runs[i].len;
+			__uint128_t run_mask = naios_u128_run_mask(start, len);
+			ppnum_t first_pnum = pmap_first_pnum + (ppnum_t)(idx * MAX_COLORS);
+
+			assert((_vm_pages_free_masks[idx] & run_mask) == 0);
+
+			for (uint32_t b = start; b < (uint32_t)start + (uint32_t)len; b++) {
+				vm_page_t m = vm_page_find_canonical(first_pnum + b);
+				assert(m->vmp_q_state == VM_PAGE_NOT_ON_Q);
+				m->vmp_q_state = VM_PAGE_ON_FREE_Q;
+			}
+
+			if (_vm_pages_free_masks[idx] == 0) {
+				ppnum_t rep_pnum = first_pnum + start;
+				vm_page_t rep_mem = vm_page_find_canonical(rep_pnum);
+				vm_page_queue_t rep_q = vm_page_free_queue_for_class(
+				    VM_MEMORY_CLASS_REGULAR,
+				    VM_PAGE_GET_COLOR_PNUM(rep_pnum));
+				vm_page_queue_enter(rep_q, rep_mem, vmp_pageq);
+				*vm_pages_free_enqueue_idx(idx) = (int8_t)start;
+			}
+
+			_vm_pages_free_masks[idx] |= run_mask;
+			_vm_pages_reported_masks[idx] |= run_mask;
+
+			VM_COUNTER_ADD(&vm_page_queue_free.vmpfq_count, len);
+			VM_COUNTER_ADD(&vm_page_free_count, len);
+		}
+
+		vmp_free_list_result_t res = { .vmpr_regular = batch_pages };
+		if (vm_page_free_queue_has_any_waiters()) {
+			vm_page_free_queue_handle_wakeups_and_unlock(res);
+		} else {
+			vm_free_page_unlock();
+		}
+
+		total_swept += batch_pages;
+	}
+
+	return total_swept;
+}
+#endif /* XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM */
+
 uint64_t
 naios_free_page_report_sweep(uint32_t max_mb)
 {
@@ -6153,40 +6497,54 @@ naios_free_page_report_sweep(uint32_t max_mb)
 	uint64_t max_pages = (max_mb > 0)
 	    ? ((uint64_t)max_mb * (1024ULL * 1024ULL / PAGE_SIZE))
 	    : ~0ULL;
-	/* Keep at least 256 MiB above vm_page_free_target free during the sweep. */
-	uint32_t reserve = vm_page_free_target + 16384;
-	uint64_t grabbed = 0;
-	vm_page_t held_all = VM_PAGE_NULL;
 
-	while (grabbed < max_pages && vm_page_free_count > reserve) {
-		vm_page_t batch_head = VM_PAGE_NULL;
-		vm_page_t batch_tail = VM_PAGE_NULL;
-		uint32_t batch_cnt = 0;
+#if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
+	if (vm_pages_free_masks() && _vm_pages_reported_masks &&
+	    _vm_pages_free_masks_len > 0) {
+		(void)naios_free_page_report_sweep_masks(max_pages);
+	} else
+#endif /* XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM */
+	{
+		/* Legacy fallback when _vm_pages_free_masks is disabled. */
+		uint32_t reserve = vm_page_free_target + 16384;
+		uint64_t grabbed = 0;
+		vm_page_t held_all = VM_PAGE_NULL;
 
-		while (batch_cnt < 256 && grabbed < max_pages && vm_page_free_count > reserve) {
-			vm_page_t m = vm_page_grab();
-			if (m == VM_PAGE_NULL) {
+		while (grabbed < max_pages && vm_page_free_count > reserve) {
+			vm_page_t batch_head = VM_PAGE_NULL;
+			vm_page_t batch_tail = VM_PAGE_NULL;
+			uint32_t batch_cnt = 0;
+
+			while (batch_cnt < 256 && grabbed < max_pages &&
+			    vm_page_free_count > reserve) {
+				vm_page_t m = vm_page_grab();
+				if (m == VM_PAGE_NULL) {
+					break;
+				}
+				m->vmp_snext = batch_head;
+				if (batch_tail == VM_PAGE_NULL) {
+					batch_tail = m;
+				}
+				batch_head = m;
+				batch_cnt++;
+				grabbed++;
+			}
+			if (batch_cnt == 0) {
 				break;
 			}
-			m->vmp_snext = batch_head;
-			if (batch_tail == VM_PAGE_NULL) {
-				batch_tail = m;
-			}
-			batch_head = m;
-			batch_cnt++;
-			grabbed++;
+			naios_hvc_report_slist(batch_head);
+			batch_tail->vmp_snext = held_all;
+			held_all = batch_head;
 		}
-		if (batch_cnt == 0) {
-			break;
+
+		if (held_all != VM_PAGE_NULL) {
+			/* Returned while naios_sweep_in_progress==1 so vm_page_free_list won't re-report. */
+			vm_page_free_list(held_all, FALSE);
 		}
-		naios_hvc_report_slist(batch_head);
-		batch_tail->vmp_snext = held_all;
-		held_all = batch_head;
 	}
 
-	if (held_all != VM_PAGE_NULL) {
-		/* Returned while naios_sweep_in_progress==1 so vm_page_free_list won't re-report. */
-		vm_page_free_list(held_all, FALSE);
+	if (max_mb == 0) {
+		os_atomic_store(&naios_unreported_freed_pages, 0, relaxed);
 	}
 
 	os_atomic_store(&naios_sweep_in_progress, 0, release);
@@ -6194,16 +6552,96 @@ naios_free_page_report_sweep(uint32_t max_mb)
 	return (after_pages >= before_pages) ? (after_pages - before_pages) : 0;
 }
 
+/*
+ * Event-driven, debounced auto-sweep for single-page frees (vm_page_release)
+ * that bypass vm_page_free_list(). Called ~1/sec from VM_naios_filecache_trim.
+ * Returns TRUE when more chunked sweep work remains (caller uses 100ms sleep).
+ */
+boolean_t
+naios_free_page_report_tick(void)
+{
+	const uint64_t threshold_pages = 4096ULL; /* 64 MiB @ 16 KiB pages */
+	static uint32_t last_free_count = 0;
+	static uint64_t stable_since = 0;
+	static uint64_t last_sweep_time = 0;
+	static uint64_t one_sec_abs = 0;
+	static uint64_t three_sec_abs = 0;
+
+	if (!os_atomic_load(&naios_free_page_report, relaxed) ||
+	    !os_atomic_load(&naios_free_page_report_ready, relaxed)) {
+		return FALSE;
+	}
+
+	if (__improbable(one_sec_abs == 0)) {
+		clock_interval_to_absolutetime_interval(1, NSEC_PER_SEC, &one_sec_abs);
+		three_sec_abs = one_sec_abs * 3ULL;
+	}
+
+	uint64_t now = mach_absolute_time();
+	uint32_t cur_free = vm_page_free_count;
+
+	if (last_sweep_time != 0 && (now - last_sweep_time) < three_sec_abs) {
+		stable_since = 0;
+		last_free_count = cur_free;
+		return FALSE;
+	}
+
+	uint64_t unreported = os_atomic_load(&naios_unreported_freed_pages, relaxed);
+	if (unreported < threshold_pages) {
+		stable_since = 0;
+		last_free_count = cur_free;
+		return FALSE;
+	}
+
+	/* Debounce: defer if free pages are actively dropping (>16 MiB) due to re-allocation. */
+	if (cur_free + 1024U < last_free_count) {
+		stable_since = 0;
+		last_free_count = cur_free;
+		return FALSE;
+	}
+
+	last_free_count = cur_free;
+	if (stable_since == 0) {
+		stable_since = now;
+		return FALSE;
+	}
+	if ((now - stable_since) < one_sec_abs) {
+		return FALSE;
+	}
+
+	stable_since = 0;
+	os_atomic_store(&naios_unreported_freed_pages, 0, relaxed);
+	/*
+	 * Perform one complete pass (max_mb == 0) so held_all prevents LIFO
+	 * re-grabbing of the same top pages. Sweep keeps >=256 MiB reserved
+	 * and drops free-queue locks around every HVC batch.
+	 */
+	(void)naios_free_page_report_sweep(0);
+	last_free_count = vm_page_free_count;
+	last_sweep_time = mach_absolute_time();
+	return FALSE;
+}
+
 void
 naios_free_page_report_init(void)
 {
 	PE_parse_boot_argn("naios.free_page_report",
 	    &naios_free_page_report, sizeof(naios_free_page_report));
+	boolean_t ok = FALSE;
 	if (naios_free_page_report) {
-		boolean_t ok = naios_free_page_report_probe();
+		ok = naios_free_page_report_probe();
+	}
+#if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
+	printf("naios: free_masks=%u lifo=%u clusters=%u min_run=%u free_page_report=%u hvc_ready=%u\n",
+	    vm_pages_free_masks() ? 1 : 0, naios_free_masks_lifo,
+	    _vm_pages_free_masks_len, naios_sweep_min_run_pages,
+	    naios_free_page_report, ok ? 1 : 0);
+#else
+	if (naios_free_page_report) {
 		printf("naios: free_page_report=%u hvc_ready=%u\n",
 		    naios_free_page_report, ok ? 1 : 0);
 	}
+#endif
 }
 
 void
@@ -6252,10 +6690,20 @@ vm_page_free_list(vm_page_t freeq, bool prepare_object)
 
 		if (list.vmpl_count) {
 			if (os_atomic_load(&naios_free_page_report, relaxed) &&
-			    os_atomic_load(&naios_free_page_report_ready, relaxed) &&
-			    list.vmpl_count >= 16 &&
 			    !os_atomic_load(&naios_sweep_in_progress, relaxed)) {
-				naios_hvc_report_slist(list.vmpl_head);
+#if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
+				if (vm_pages_free_masks()) {
+					os_atomic_add(&naios_unreported_freed_pages,
+					    list.vmpl_count, relaxed);
+				} else
+#endif
+				if (os_atomic_load(&naios_free_page_report_ready, relaxed) &&
+				    list.vmpl_count >= 16) {
+					naios_hvc_report_slist(list.vmpl_head);
+				} else {
+					os_atomic_add(&naios_unreported_freed_pages,
+					    list.vmpl_count, relaxed);
+				}
 			}
 			vm_page_free_queue_enter_list(list, VMP_RELEASE_NONE);
 		}
@@ -7538,6 +7986,11 @@ vm_page_verify_free_lists( void )
 	if (!vm_page_verify_all_free_lists_enabled) {
 		return;
 	}
+#if XNU_VM_HAS_FREE_MASKS
+	if (vm_pages_free_masks()) {
+		return;
+	}
+#endif /* XNU_VM_HAS_FREE_MASKS */
 
 	npages = 0;
 	nlopages = 0;
@@ -9833,7 +10286,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
 		}
 	}
 
-#if CONFIG_SPTM
+#if XNU_VM_HAS_FREE_MASKS
 	if (vm_pages_free_masks()) {
 		uint32_t  bits = vm_pages_free_mask_len() * MAX_COLORS;
 		bitmap_t *map  = vm_pages_free_masks_as_bitmap(0);
@@ -9846,7 +10299,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
 			hib_free_boilerplate(mem);
 		}
 	} else
-#endif /* CONFIG_SPTM */
+#endif /* XNU_VM_HAS_FREE_MASKS */
 	{
 		vm_page_free_queue_foreach(&vm_page_queue_free, hib_free_boilerplate);
 	}

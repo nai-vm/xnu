@@ -110,6 +110,7 @@
 #include <vm/vm_purgeable_internal.h>
 #include <vm/vm_shared_region.h>
 #include <vm/vm_compressor_internal.h>
+#include <vm/naios_vm_opt.h>
 #include <vm/vm_kern_xnu.h>
 #include <vm/vm_iokit.h>
 #include <vm/vm_ubc.h>
@@ -344,7 +345,9 @@ struct vm_pageout_debug vm_pageout_debug;
 struct vm_pageout_vminfo vm_pageout_vminfo;
 struct vm_pageout_state  vm_pageout_state;
 
-#if XNU_TARGET_OS_OSX
+#if NAIOS_DEFAULT_DISABLE_COMPRESSOR
+#define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_NOT_CONFIGURED
+#elif XNU_TARGET_OS_OSX
 #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_COMPRESSOR_WITH_SWAP
 #elif CONFIG_FREEZE
 #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_FREEZER_WITH_SWAP
@@ -5666,6 +5669,15 @@ vm_config_init(void)
 {
 	bzero(&vm_config, sizeof(vm_config));
 
+#if NAIOS_DEFAULT_DISABLE_COMPRESSOR
+	{
+		uint32_t explicit_mode = 0;
+		if (!PE_parse_boot_argn("vm_compressor", &explicit_mode, sizeof(explicit_mode))) {
+			vm_compressor_mode = VM_PAGER_NOT_CONFIGURED;
+		}
+	}
+#endif
+
 	vm_log("\"vm_compressor_mode\" is %d\n", vm_compressor_mode);
 
 	if (osenvironment_is_diagnostics() || osenvironment_is_device_recovery()) {
@@ -5751,7 +5763,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, vm_pageout_create_gc_thread);
  * Only evicts clean, unreferenced, non-wired external (file-backed) and
  * speculative pages; never touches internal/anonymous pages or triggers swap.
  */
-uint32_t naios_file_cache_max_mb = 0;
+uint32_t naios_file_cache_max_mb = NAIOS_DEFAULT_FILE_CACHE_MAX_MB;
 uint32_t naios_speculative_max_mb = 0;
 uint64_t naios_file_cache_reclaimed_pages = 0;
 static int naios_filecache_event = 0;
@@ -5992,55 +6004,62 @@ naios_filecache_trim_once(uint32_t limit_pages, uint32_t spec_limit_pages)
 	vm_page_unlock_queues();
 }
 
+extern void naios_free_page_report_init(void);
+extern uint32_t naios_free_page_report;
+extern uint64_t naios_free_page_report_sweep(uint32_t max_mb);
+extern boolean_t naios_free_page_report_tick(void);
+
 OS_NORETURN
 static void
 naios_filecache_trim_thread(void *param __unused, wait_result_t wr __unused)
 {
 	for (;;) {
 		uint32_t max_mb = os_atomic_load(&naios_file_cache_max_mb, relaxed);
-		if (max_mb == 0) {
+		uint32_t fpr_on = os_atomic_load(&naios_free_page_report, relaxed);
+		if (max_mb == 0 && fpr_on == 0) {
 			assert_wait((event_t)&naios_filecache_event, THREAD_UNINT);
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
 
-		uint32_t limit_pages = (uint32_t)(((uint64_t)max_mb << 20) >> PAGE_SHIFT);
-		uint32_t spec_mb = os_atomic_load(&naios_speculative_max_mb, relaxed);
-		uint32_t spec_limit_pages;
-		if (spec_mb > 0) {
-			spec_limit_pages = (uint32_t)(((uint64_t)spec_mb << 20) >> PAGE_SHIFT);
-		} else {
-			spec_limit_pages = limit_pages / 8;
-			if (spec_limit_pages < 512) {
-				spec_limit_pages = 512;
+		boolean_t more_trim = FALSE;
+		if (max_mb > 0) {
+			uint32_t limit_pages = (uint32_t)(((uint64_t)max_mb << 20) >> PAGE_SHIFT);
+			uint32_t spec_mb = os_atomic_load(&naios_speculative_max_mb, relaxed);
+			uint32_t spec_limit_pages;
+			if (spec_mb > 0) {
+				spec_limit_pages = (uint32_t)(((uint64_t)spec_mb << 20) >> PAGE_SHIFT);
+			} else {
+				spec_limit_pages = limit_pages / 8;
+				if (spec_limit_pages < 512) {
+					spec_limit_pages = 512;
+				}
+				if (spec_limit_pages > 2048) {
+					spec_limit_pages = 2048;
+				}
 			}
-			if (spec_limit_pages > 2048) {
-				spec_limit_pages = 2048;
+
+			vm_pageout_state.vm_page_speculative_percentage = 1;
+
+			if (vm_page_speculative_count > spec_limit_pages ||
+			    vm_page_pageable_external_count > limit_pages) {
+				naios_filecache_trim_once(limit_pages, spec_limit_pages);
+				if (vm_page_speculative_count > spec_limit_pages ||
+				    vm_page_pageable_external_count > limit_pages) {
+					more_trim = TRUE;
+				}
 			}
 		}
 
-		vm_pageout_state.vm_page_speculative_percentage = 1;
+		boolean_t more_sweep = (fpr_on != 0) ? naios_free_page_report_tick() : FALSE;
 
-		boolean_t did_trim = FALSE;
-		if (vm_page_speculative_count > spec_limit_pages ||
-		    vm_page_pageable_external_count > limit_pages) {
-			naios_filecache_trim_once(limit_pages, spec_limit_pages);
-			did_trim = TRUE;
-		}
-
-		uint32_t sleep_ms = (did_trim &&
-		    (vm_page_speculative_count > spec_limit_pages ||
-		    vm_page_pageable_external_count > limit_pages)) ? 100 : 1000;
+		uint32_t sleep_ms = (more_trim || more_sweep) ? 100 : 1000;
 		uint64_t deadline;
 		clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline((event_t)&naios_filecache_event, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
-
-extern void naios_free_page_report_init(void);
-extern uint32_t naios_free_page_report;
-extern uint64_t naios_free_page_report_sweep(uint32_t max_mb);
 
 static void
 naios_filecache_start(void)

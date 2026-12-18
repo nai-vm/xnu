@@ -55,6 +55,7 @@
 #include <vm/vm_page.h>
 #include <vm/vm_page_internal.h>
 #include <vm/vm_pageout_xnu.h>
+#include <vm/naios_vm_opt.h>
 #include <vm/vm_shared_region_xnu.h>
 #include <vm/vm_map_xnu.h>
 #include <vm/vm_kern_xnu.h>
@@ -696,21 +697,34 @@ ml_init_lock_timeout(void)
 	uint32_t slto;
 
 	if (PE_parse_boot_argn("slto_us", &slto, sizeof(slto))) {
-		lto_timeout_ns = slto * NSEC_PER_USEC;
+		lto_timeout_ns = (uint64_t)slto * NSEC_PER_USEC;
 		nanoseconds_to_absolutetime(lto_timeout_ns, &lto_abstime);
 		os_atomic_store(&LockTimeOut, lto_abstime, relaxed);
+#if NAIOS_DEFAULT_LOCK_TIMEOUT_US > 0
+	} else {
+		lto_timeout_ns = (uint64_t)NAIOS_DEFAULT_LOCK_TIMEOUT_US * NSEC_PER_USEC;
+		nanoseconds_to_absolutetime(lto_timeout_ns, &lto_abstime);
+		os_atomic_store(&LockTimeOut, lto_abstime, relaxed);
+#else
 	} else {
 		lto_abstime = os_atomic_load(&LockTimeOut, relaxed);
 		absolutetime_to_nanoseconds(lto_abstime, &lto_timeout_ns);
+#endif
 	}
 
 	os_atomic_store(&LockTimeOutUsec, lto_timeout_ns / NSEC_PER_USEC, relaxed);
 
 	if (PE_parse_boot_argn("tlto_us", &slto, sizeof(slto))) {
-		nanoseconds_to_absolutetime(slto * NSEC_PER_USEC, &lto_abstime);
+		nanoseconds_to_absolutetime((uint64_t)slto * NSEC_PER_USEC, &lto_abstime);
 		os_atomic_store(&TLockTimeOut, lto_abstime, relaxed);
+#if NAIOS_DEFAULT_LOCK_TIMEOUT_US > 0
+	} else {
+		nanoseconds_to_absolutetime((uint64_t)NAIOS_DEFAULT_LOCK_TIMEOUT_US * NSEC_PER_USEC, &lto_abstime);
+		os_atomic_store(&TLockTimeOut, lto_abstime, relaxed);
+#else
 	} else if (lto_abstime != 0) {
 		os_atomic_store(&TLockTimeOut, lto_abstime >> 1, relaxed);
+#endif
 	} // else take default from MACHINE_TIMEOUT.
 
 	uint64_t mtxspin;
