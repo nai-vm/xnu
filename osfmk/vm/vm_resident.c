@@ -6118,6 +6118,7 @@ struct naios_hvc_range {
 #define NAIOS_HVC_PING          0ULL
 #define NAIOS_HVC_FREE_RANGE    1ULL
 #define NAIOS_HVC_FREE_BATCH    2ULL
+#define NAIOS_HVC_REGISTER_FREE_MASKS 5ULL
 #define NAIOS_HVC_VERSION_V1    0x4e420001ULL
 
 static inline uint64_t
@@ -6632,6 +6633,24 @@ naios_free_page_report_init(void)
 		ok = naios_free_page_report_probe();
 	}
 #if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
+	if (vm_pages_free_masks() && _vm_pages_free_masks_len > 0 && naios_free_page_report_probe()) {
+		vm_offset_t fm_va = (vm_offset_t)_vm_pages_free_masks;
+		uint64_t fm_gpa = (uint64_t)kvtophys(fm_va);
+		uint64_t fm_bytes = (uint64_t)_vm_pages_free_masks_len * sizeof(__uint128_t);
+		boolean_t contig = (fm_gpa != 0 && fm_bytes > 0 && fm_bytes <= 0xffffffffULL &&
+		    (uint64_t)pmap_first_pnum <= 0xffffffffULL);
+		for (uint64_t off = PAGE_SIZE; contig && off < fm_bytes; off += PAGE_SIZE) {
+			if ((uint64_t)kvtophys(fm_va + off) != fm_gpa + off) {
+				contig = FALSE;
+			}
+		}
+		if (contig) {
+			uint64_t packed = (fm_bytes << 32) | ((uint64_t)pmap_first_pnum & 0xffffffffULL);
+			(void)naios_hvc_call(NAIOS_HVC_REGISTER_FREE_MASKS, fm_gpa, packed);
+			printf("naios: registered free_masks bitmap gpa=0x%llx bytes=%llu first_pnum=0x%x\n",
+			    (unsigned long long)fm_gpa, (unsigned long long)fm_bytes, pmap_first_pnum);
+		}
+	}
 	printf("naios: free_masks=%u lifo=%u clusters=%u min_run=%u free_page_report=%u hvc_ready=%u\n",
 	    vm_pages_free_masks() ? 1 : 0, naios_free_masks_lifo,
 	    _vm_pages_free_masks_len, naios_sweep_min_run_pages,
