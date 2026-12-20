@@ -1477,6 +1477,14 @@ vm_shared_region_undo_mappings(
  * avoid kernel stack overflow.
  */
 __attribute__((noinline))
+extern uint64_t naios_dax_sr_mappings;
+extern uint64_t naios_dax_sr_bytes;
+extern uint64_t naios_dax_sr_slid_skipped;
+extern boolean_t naios_dax_lookup_file_control(
+	memory_object_control_t control,
+	uint64_t                *out_gpa,
+	uint64_t                *out_size);
+
 static kern_return_t
 vm_shared_region_map_file_setup(
 	vm_shared_region_t              shared_region,
@@ -1702,6 +1710,10 @@ vm_shared_region_map_file_setup(
 		file_object = memory_object_control_to_vm_object(file_control);
 		assert(file_object);
 
+		uint64_t file_dax_gpa = 0;
+		uint64_t file_dax_size = 0;
+		(void)naios_dax_lookup_file_control(file_control, &file_dax_gpa, &file_dax_size);
+
 		if (!file_object->object_is_shared_cache) {
 			vm_object_lock(file_object);
 			file_object->object_is_shared_cache = true;
@@ -1804,7 +1816,56 @@ vm_shared_region_map_file_setup(
 				mappings[i].sms_max_prot);
 
 			/* establish that mapping, OK if it's "already" there */
-			if (map_port == MACH_PORT_NULL) {
+			uint64_t rounded_size = vm_map_round_page(
+				mappings[i].sms_size, VM_MAP_PAGE_MASK(sr_map));
+			uint64_t dax_end_off = 0;
+			bool use_dax = (file_dax_gpa != 0) &&
+			    (map_port != MACH_PORT_NULL) &&
+			    ((mappings[i].sms_init_prot & (VM_PROT_WRITE | VM_PROT_ZF)) == 0) &&
+			    ((mappings[i].sms_max_prot & (VM_PROT_WRITE | VM_PROT_SLIDE)) == 0) &&
+			    ((mappings[i].sms_file_offset & PAGE_MASK_64) == 0) &&
+			    (rounded_size > 0) &&
+			    !os_add_overflow(mappings[i].sms_file_offset, rounded_size, &dax_end_off) &&
+			    (dax_end_off <= file_dax_size);
+			if (use_dax) {
+				object = vm_object_allocate(rounded_size, sr_map->serial_id);
+				if (object == VM_OBJECT_NULL) {
+					kr = KERN_RESOURCE_SHORTAGE;
+				} else {
+					vm_object_lock(object);
+					VM_OBJECT_SET_PRIVATE(object, TRUE);
+					VM_OBJECT_SET_PHYS_CONTIGUOUS(object, TRUE);
+					object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+					object->wimg_bits = VM_WIMG_INNERWBACK;
+					vm_object_unlock(object);
+					kr = vm_object_populate_with_private(
+						object,
+						0,
+						(ppnum_t)((file_dax_gpa + mappings[i].sms_file_offset) >> PAGE_SHIFT),
+						(vm_size_t)rounded_size);
+					if (kr == KERN_SUCCESS) {
+						kr = vm_map_enter(
+							sr_map,
+							&target_address,
+							rounded_size,
+							0,
+							vmk_flags,
+							object,
+							0,
+							FALSE,
+							mappings[i].sms_init_prot & VM_PROT_ALL,
+							mappings[i].sms_max_prot & VM_PROT_ALL,
+							VM_INHERIT_DEFAULT);
+					}
+					if (kr == KERN_SUCCESS) {
+						os_atomic_inc(&naios_dax_sr_mappings, relaxed);
+						os_atomic_add(&naios_dax_sr_bytes, rounded_size, relaxed);
+					} else {
+						vm_object_deallocate(object);
+						object = VM_OBJECT_NULL;
+					}
+				}
+			} else if (map_port == MACH_PORT_NULL) {
 				/*
 				 * We want to map some anonymous memory in a shared region.
 				 * We have to create the VM object now, so that it can be mapped "copy-on-write".
@@ -1828,6 +1889,9 @@ vm_shared_region_map_file_setup(
 						VM_INHERIT_DEFAULT);
 				}
 			} else {
+				if (file_dax_gpa != 0 && (mappings[i].sms_max_prot & VM_PROT_SLIDE)) {
+					os_atomic_inc(&naios_dax_sr_slid_skipped, relaxed);
+				}
 				object = VM_OBJECT_NULL; /* no anonymous memory here */
 				kr = mach_vm_map_kernel(
 					sr_map,
@@ -4088,6 +4152,77 @@ post_sys_powersource_internal(int i, int internal)
 	}
 }
 #endif /* XNU_TARGET_OS_OSX */
+
+extern uint64_t naios_dax_gpa_base;
+extern uint64_t naios_dax_size;
+
+kern_return_t naios_dax_map_into_map(
+	vm_map_t        target_map,
+	uint64_t        dax_offset,
+	uint64_t        len,
+	uint64_t        *out_va);
+
+kern_return_t
+naios_dax_map_into_map(
+	vm_map_t        target_map,
+	uint64_t        dax_offset,
+	uint64_t        len,
+	uint64_t        *out_va)
+{
+	uint64_t end = 0;
+	uint64_t base = naios_dax_gpa_base;
+	uint64_t total = naios_dax_size;
+
+	if (target_map == VM_MAP_NULL || out_va == NULL || base == 0 || total == 0 ||
+	    len == 0 || (dax_offset & PAGE_MASK_64) != 0 || (len & PAGE_MASK_64) != 0 ||
+	    os_add_overflow(dax_offset, len, &end) || end > total) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	vm_object_t obj = vm_object_allocate(len, target_map->serial_id);
+	if (obj == VM_OBJECT_NULL) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	vm_object_lock(obj);
+	VM_OBJECT_SET_PRIVATE(obj, TRUE);
+	VM_OBJECT_SET_PHYS_CONTIGUOUS(obj, TRUE);
+	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	obj->wimg_bits = VM_WIMG_INNERWBACK;
+	vm_object_unlock(obj);
+
+	kern_return_t kr = vm_object_populate_with_private(
+		obj,
+		0,
+		(ppnum_t)((base + dax_offset) >> PAGE_SHIFT),
+		(vm_size_t)len);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return kr;
+	}
+
+	vm_map_offset_t va = 0;
+	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
+	vmk_flags.vmkf_no_copy_on_read = 1;
+	kr = vm_map_enter(
+		target_map,
+		&va,
+		len,
+		0,
+		vmk_flags,
+		obj,
+		0,
+		FALSE,
+		VM_PROT_READ | VM_PROT_EXECUTE,
+		VM_PROT_READ | VM_PROT_EXECUTE,
+		VM_INHERIT_NONE);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return kr;
+	}
+
+	*out_va = (uint64_t)va;
+	return KERN_SUCCESS;
+}
 
 void *
 vm_shared_region_root_dir(

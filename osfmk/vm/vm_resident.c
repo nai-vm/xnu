@@ -6118,8 +6118,185 @@ struct naios_hvc_range {
 #define NAIOS_HVC_PING          0ULL
 #define NAIOS_HVC_FREE_RANGE    1ULL
 #define NAIOS_HVC_FREE_BATCH    2ULL
+#define NAIOS_HVC_DAX_GPA       3ULL
+#define NAIOS_HVC_DAX_SIZE      4ULL
 #define NAIOS_HVC_REGISTER_FREE_MASKS 5ULL
 #define NAIOS_HVC_VERSION_V1    0x4e420001ULL
+
+/*
+ * naiOS Split-Mapping DAX window state (plain __DATA to stay within 25F71 __DATA_CONST ceiling).
+ */
+uint64_t naios_dax_gpa_base = 0;
+uint64_t naios_dax_size = 0;
+uint64_t naios_dax_fault_pages = 0;
+uint64_t naios_dax_sr_files_matched = 0;
+uint64_t naios_dax_sr_mappings = 0;
+uint64_t naios_dax_sr_bytes = 0;
+uint64_t naios_dax_sr_slid_skipped = 0;
+
+#define NAIOS_DAX_MAX_ENTRIES 64U
+#define NAIOS_DAX_HEADER_MAGIC "NAIDAX01"
+
+struct naios_dax_entry {
+	uint8_t  uuid[16];
+	uint64_t offset_bytes;
+	uint64_t size_bytes;
+	char     name[64];
+};
+
+struct naios_dax_fc_binding {
+	memory_object_control_t control;
+	uint64_t                dax_gpa;
+	uint64_t                dax_size;
+};
+
+static struct naios_dax_entry naios_dax_entries[NAIOS_DAX_MAX_ENTRIES];
+static uint32_t naios_dax_entry_count = 0;
+static uint32_t naios_dax_header_loaded = 0;
+static struct naios_dax_fc_binding naios_dax_fc_table[NAIOS_DAX_MAX_ENTRIES];
+static uint32_t naios_dax_fc_count = 0;
+
+extern vm_offset_t io_map(
+	vm_map_offset_t phys_addr,
+	vm_size_t       size,
+	unsigned int    flags,
+	vm_prot_t       prot,
+	bool            unmappable);
+
+boolean_t naios_is_dax_pa(pmap_paddr_t pa);
+void naios_dax_init(void);
+void naios_dax_bind_file_control(
+	memory_object_control_t control,
+	const uint8_t           uuid[16],
+	uint64_t                file_size);
+boolean_t naios_dax_lookup_file_control(
+	memory_object_control_t control,
+	uint64_t                *out_gpa,
+	uint64_t                *out_size);
+
+static void
+naios_dax_parse_header_once(void)
+{
+	if (naios_dax_size < PAGE_SIZE || naios_dax_gpa_base == 0) {
+		return;
+	}
+	if (!os_atomic_cmpxchg(&naios_dax_header_loaded, 0, 1, acq_rel)) {
+		return;
+	}
+	vm_offset_t kva = io_map(naios_dax_gpa_base, PAGE_SIZE, VM_WIMG_INNERWBACK, VM_PROT_READ, false);
+	if (kva == 0) {
+		return;
+	}
+	const uint8_t *hdr = (const uint8_t *)kva;
+	if (bcmp(hdr, NAIOS_DAX_HEADER_MAGIC, 8) != 0) {
+		return;
+	}
+	uint32_t ver = 0;
+	uint32_t cnt = 0;
+	bcopy(hdr + 8, &ver, sizeof(ver));
+	bcopy(hdr + 12, &cnt, sizeof(cnt));
+	if (ver != 1 || cnt == 0) {
+		return;
+	}
+	if (cnt > NAIOS_DAX_MAX_ENTRIES) {
+		cnt = NAIOS_DAX_MAX_ENTRIES;
+	}
+	uint32_t valid = 0;
+	for (uint32_t i = 0; i < cnt; i++) {
+		const uint8_t *rec = hdr + 32 + (size_t)i * 96U;
+		uint64_t off = 0;
+		uint64_t sz = 0;
+		uint64_t end = 0;
+		bcopy(rec + 16, &off, sizeof(off));
+		bcopy(rec + 24, &sz, sizeof(sz));
+		uint64_t aligned_sz = (sz + PAGE_MASK_64) & ~PAGE_MASK_64;
+		if (off < PAGE_SIZE || (off & PAGE_MASK_64) != 0 || sz == 0 ||
+		    os_add_overflow(off, aligned_sz, &end) || end > naios_dax_size) {
+			continue;
+		}
+		bcopy(rec, naios_dax_entries[valid].uuid, 16);
+		naios_dax_entries[valid].offset_bytes = off;
+		naios_dax_entries[valid].size_bytes = aligned_sz;
+		bcopy(rec + 32, naios_dax_entries[valid].name, 63);
+		naios_dax_entries[valid].name[63] = '\0';
+		valid++;
+	}
+	os_atomic_store(&naios_dax_entry_count, valid, release);
+	printf("naios: dax NAIDAX01 table loaded entries=%u\n", valid);
+}
+
+void
+naios_dax_bind_file_control(
+	memory_object_control_t control,
+	const uint8_t           uuid[16],
+	uint64_t                file_size)
+{
+	if (control == MEMORY_OBJECT_CONTROL_NULL || uuid == NULL || naios_dax_size == 0) {
+		return;
+	}
+	if (os_atomic_load(&naios_dax_header_loaded, acquire) == 0) {
+		naios_dax_parse_header_once();
+	}
+	uint32_t cnt = os_atomic_load(&naios_dax_entry_count, acquire);
+	for (uint32_t i = 0; i < cnt; i++) {
+		if (bcmp(naios_dax_entries[i].uuid, uuid, 16) == 0 &&
+		    file_size <= naios_dax_entries[i].size_bytes) {
+			uint64_t gpa = naios_dax_gpa_base + naios_dax_entries[i].offset_bytes;
+			uint64_t sz = naios_dax_entries[i].size_bytes;
+			uint32_t cur = os_atomic_load(&naios_dax_fc_count, acquire);
+			for (uint32_t j = 0; j < cur; j++) {
+				if (naios_dax_fc_table[j].control == control) {
+					naios_dax_fc_table[j].dax_gpa = gpa;
+					naios_dax_fc_table[j].dax_size = sz;
+					return;
+				}
+			}
+			if (cur < NAIOS_DAX_MAX_ENTRIES) {
+				naios_dax_fc_table[cur].control = control;
+				naios_dax_fc_table[cur].dax_gpa = gpa;
+				naios_dax_fc_table[cur].dax_size = sz;
+				os_atomic_store(&naios_dax_fc_count, cur + 1, release);
+				os_atomic_inc(&naios_dax_sr_files_matched, relaxed);
+			}
+			return;
+		}
+	}
+}
+
+boolean_t
+naios_dax_lookup_file_control(
+	memory_object_control_t control,
+	uint64_t                *out_gpa,
+	uint64_t                *out_size)
+{
+	if (control == MEMORY_OBJECT_CONTROL_NULL || naios_dax_size == 0) {
+		return FALSE;
+	}
+	uint32_t cur = os_atomic_load(&naios_dax_fc_count, acquire);
+	for (uint32_t j = 0; j < cur; j++) {
+		if (naios_dax_fc_table[j].control == control) {
+			if (out_gpa) {
+				*out_gpa = naios_dax_fc_table[j].dax_gpa;
+			}
+			if (out_size) {
+				*out_size = naios_dax_fc_table[j].dax_size;
+			}
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+boolean_t
+naios_is_dax_pa(pmap_paddr_t pa)
+{
+	uint64_t size = naios_dax_size;
+	uint64_t base = naios_dax_gpa_base;
+	if (size == 0 || (uint64_t)pa < base) {
+		return FALSE;
+	}
+	return ((uint64_t)pa - base) < size;
+}
 
 static inline uint64_t
 naios_hvc_call(uint64_t op, uint64_t arg1, uint64_t arg2)
@@ -6624,6 +6801,40 @@ naios_free_page_report_tick(void)
 }
 
 void
+naios_dax_init(void)
+{
+	uint64_t gpa = 0;
+	uint64_t size = 0;
+	uint64_t end = 0;
+
+	PE_parse_boot_argn("naios.dax_gpa", &gpa, sizeof(gpa));
+	PE_parse_boot_argn("naios.dax_size", &size, sizeof(size));
+
+	if ((gpa == 0 || size == 0) && naios_free_page_report_probe()) {
+		uint64_t hvc_gpa = naios_hvc_call(NAIOS_HVC_DAX_GPA, 0, 0);
+		uint64_t hvc_size = naios_hvc_call(NAIOS_HVC_DAX_SIZE, 0, 0);
+		if (hvc_gpa != 0 && hvc_gpa != ~0ULL && hvc_size != 0 && hvc_size != ~0ULL) {
+			gpa = hvc_gpa;
+			size = hvc_size;
+		}
+	}
+
+	if (gpa == 0 || size == 0 || (gpa & PAGE_MASK_64) != 0 || (size & PAGE_MASK_64) != 0 ||
+	    os_add_overflow(gpa, size, &end)) {
+		naios_dax_gpa_base = 0;
+		naios_dax_size = 0;
+		return;
+	}
+
+	naios_dax_gpa_base = gpa;
+	naios_dax_size = size;
+	printf("naios: dax window gpa=0x%llx size=0x%llx\n",
+	    (unsigned long long)naios_dax_gpa_base,
+	    (unsigned long long)naios_dax_size);
+	naios_dax_parse_header_once();
+}
+
+void
 naios_free_page_report_init(void)
 {
 	PE_parse_boot_argn("naios.free_page_report",
@@ -6632,6 +6843,7 @@ naios_free_page_report_init(void)
 	if (naios_free_page_report) {
 		ok = naios_free_page_report_probe();
 	}
+	naios_dax_init();
 #if XNU_VM_HAS_FREE_MASKS && !CONFIG_SPTM
 	if (vm_pages_free_masks() && _vm_pages_free_masks_len > 0 && naios_free_page_report_probe()) {
 		vm_offset_t fm_va = (vm_offset_t)_vm_pages_free_masks;

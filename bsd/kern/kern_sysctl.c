@@ -4858,6 +4858,62 @@ SYSCTL_QUAD(_vm, OID_AUTO, naios_free_page_reported_pages,
 SYSCTL_QUAD(_vm, OID_AUTO, naios_free_page_report_calls,
     CTLFLAG_RD | CTLFLAG_LOCKED, &naios_free_page_report_calls, "naiOS HVC free-page report calls");
 
+extern uint64_t naios_dax_gpa_base;
+extern uint64_t naios_dax_size;
+extern uint64_t naios_dax_fault_pages;
+extern uint64_t naios_dax_sr_files_matched;
+extern uint64_t naios_dax_sr_mappings;
+extern uint64_t naios_dax_sr_bytes;
+extern uint64_t naios_dax_sr_slid_skipped;
+extern kern_return_t naios_dax_map_into_map(
+	vm_map_t        target_map,
+	uint64_t        dax_offset,
+	uint64_t        len,
+	uint64_t        *out_va);
+
+static int
+sysctl_naios_dax_test_map SYSCTL_HANDLER_ARGS
+{
+	uint64_t req_len = 0;
+	uint64_t mapped_va = 0;
+	if (!req->newptr) {
+		return SYSCTL_OUT(req, &mapped_va, sizeof(mapped_va));
+	}
+	if (req->newlen != sizeof(req_len)) {
+		return EINVAL;
+	}
+	int err = SYSCTL_IN(req, &req_len, sizeof(req_len));
+	if (err != 0) {
+		return err;
+	}
+	kern_return_t kr = naios_dax_map_into_map(current_map(), 0, req_len, &mapped_va);
+	if (kr != KERN_SUCCESS) {
+		return EINVAL;
+	}
+	if (req->oldptr) {
+		err = SYSCTL_OUT(req, &mapped_va, sizeof(mapped_va));
+	}
+	return err;
+}
+
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_gpa_base,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_gpa_base, "naiOS DAX window guest physical base");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_size,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_size, "naiOS DAX window size in bytes");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_fault_pages,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_fault_pages, "naiOS DAX mapped pages count");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_sr_files_matched,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_sr_files_matched, "naiOS DAX matched dyld subcache files");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_sr_mappings,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_sr_mappings, "naiOS DAX shared region RO/RX mappings");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_sr_bytes,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_sr_bytes, "naiOS DAX shared region mapped bytes");
+SYSCTL_QUAD(_vm, OID_AUTO, naios_dax_sr_slid_skipped,
+    CTLFLAG_RD | CTLFLAG_LOCKED, &naios_dax_sr_slid_skipped, "naiOS DAX skipped slid/writable mappings");
+SYSCTL_PROC(_vm, OID_AUTO, naios_dax_test_map,
+    CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_naios_dax_test_map, "Q", "naiOS Step 2.1 test: map DAX [0, len) RX into current task");
+
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_30s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_30s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_60s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_60s, "");
 SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapouts_under_300s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_300s, "");

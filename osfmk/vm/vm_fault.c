@@ -3663,6 +3663,9 @@ vm_fault_pmap_validate_page(
 	return KERN_SUCCESS;
 }
 
+extern boolean_t naios_is_dax_pa(pmap_paddr_t pa);
+extern uint64_t naios_dax_fault_pages;
+
 /*
  * wrappers for pmap_enter_options()
  */
@@ -3685,6 +3688,18 @@ pmap_enter_object_options_check(
 		extra_options |= PMAP_OPTIONS_INTERNAL;
 	}
 	pmap_paddr_t physical_address = (pmap_paddr_t)ptoa(pn) + fault_phys_offset;
+
+	if (__improbable(!pmap_valid_page((ppnum_t)atop(physical_address)))) {
+		if (naios_is_dax_pa(physical_address)) {
+			if ((protection & VM_PROT_WRITE) ||
+			    ((protection & VM_PROT_EXECUTE) && pmap == kernel_pmap)) {
+				return KERN_PROTECTION_FAILURE;
+			}
+			flags = (flags & ~(VM_WIMG_MASK | VM_WIMG_USE_DEFAULT)) | VM_WIMG_INNERWBACK;
+		} else if (protection & VM_PROT_EXECUTE) {
+			return KERN_FAILURE;
+		}
+	}
 
 #if HAS_MTE
 	/*
@@ -7091,10 +7106,36 @@ handle_copy_delay:
 		/*
 		 * Set up a block mapped area
 		 */
+		pmap_paddr_t fault_pa = (pmap_paddr_t)(((vm_map_offset_t)(object->vo_shadow_offset)) +
+		    VME_OFFSET(entry) + (laddr - entry->vme_start));
+		if (__improbable(!pmap_valid_page((ppnum_t)atop(fault_pa)))) {
+			if (naios_is_dax_pa(fault_pa)) {
+				if ((prot & VM_PROT_WRITE) ||
+				    ((prot & VM_PROT_EXECUTE) &&
+				    ((caller_pmap ? caller_pmap : real_map->pmap) == kernel_pmap))) {
+					kr = KERN_PROTECTION_FAILURE;
+					goto cleanup;
+				}
+				ldelta = 0;
+				if (hdelta > (4 * PAGE_SIZE)) {
+					hdelta = 4 * PAGE_SIZE;
+				}
+				superpage = 0;
+			} else if (prot & VM_PROT_EXECUTE) {
+				kr = KERN_FAILURE;
+				goto cleanup;
+			}
+		}
 		assert((uint32_t)((ldelta + hdelta) >> fault_page_shift) == ((ldelta + hdelta) >> fault_page_shift));
 		block_map_pa = (pmap_paddr_t)(((vm_map_offset_t)(object->vo_shadow_offset)) +
 		    VME_OFFSET(entry) + (laddr - entry->vme_start) - ldelta);
 		block_map_wimg = VM_WIMG_MASK & (int)object->wimg_bits;
+		if (__improbable(!pmap_valid_page((ppnum_t)atop(block_map_pa)) &&
+		    naios_is_dax_pa(block_map_pa))) {
+			block_map_wimg = VM_WIMG_INNERWBACK;
+			os_atomic_add(&naios_dax_fault_pages,
+			    (uint64_t)((ldelta + hdelta) >> fault_page_shift), relaxed);
+		}
 		if (caller_pmap) {
 			block_map_pmap = caller_pmap;
 			block_map_va = (addr64_t)(caller_pmap_addr - ldelta);

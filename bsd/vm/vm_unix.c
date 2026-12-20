@@ -1384,6 +1384,12 @@ static void shared_region_map_and_slide_cleanup(
 	struct _sr_file_mappings *sr_file_mappings,
 	struct vm_shared_region  *shared_region);
 
+extern uint64_t naios_dax_size;
+extern void naios_dax_bind_file_control(
+	memory_object_control_t control,
+	const uint8_t           uuid[16],
+	uint64_t                file_size);
+
 /*
  * Setup part of _shared_region_map_and_slide().
  * It had to be broken out of _shared_region_map_and_slide() to
@@ -1811,6 +1817,18 @@ scdir_ok:
 				srfmp->vp->v_name));
 			error = EINVAL;
 			goto done;
+		}
+		if (naios_dax_size != 0 && srfmp->file_size >= 0x68) {
+			uint8_t dax_hdr[0x68];
+			int dax_resid = 0;
+			int dax_err = vn_rdwr(UIO_READ, srfmp->vp, (caddr_t)dax_hdr,
+			    (int)sizeof(dax_hdr), 0, UIO_SYSSPACE, IO_NODELOCKED,
+			    vfs_context_ucred(vfs_context_current()), &dax_resid, p);
+			if (dax_err == 0 && dax_resid == 0 &&
+			    bcmp(dax_hdr, "dyld_v1 ", 8) == 0) {
+				naios_dax_bind_file_control(srfmp->file_control,
+				    dax_hdr + 0x58, (uint64_t)srfmp->file_size);
+			}
 		}
 
 		/* check that the mappings are properly covered by code signatures */
